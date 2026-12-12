@@ -2,7 +2,9 @@
 //
 // Every number below is computed from the sealed snapshot at run time. No protocol is named.
 //
-//   comps        live-token protocols with a market cap (the peer set), exchanges left out
+//   comps        the peer set, our own stated universe: live-token protocols (priced) in the
+//                same standalone categories we rank (no bridges, liquid-staking wrappers or
+//                exchanges), with a listing date so age is known, not imputed. n is printed.
 //   size curve   Huber-robust fit of log10(mcap) on log10(tvl) over the comps:
 //                curve(tvl) = 10^(a + b * log10(tvl))                (a, b fitted, not chosen)
 //   peer factor  per category: 10^(median log-residual of the category's comps vs the curve,
@@ -23,9 +25,10 @@
 //                ever applied as the bounded nudge launch_factor = clamp(0.7 + 0.6p,
 //                0.72, 1.28). Its honest held-out score is printed from fit.odds_* below.
 //   implied      round(if_launched * growth * maturity * launch_factor)   <- the ranked value
-//   bear / bull  implied / cv and implied * cv, log-symmetric, where cv is the size curve's
-//                5-fold held-out median fold-error computed at run time from the comps -
-//                every row carries that measured width instead of false precision
+//   bear / bull  implied x [P25, P75] of the comps' out-of-fold log10(cap/prediction) errors -
+//                the band the curve actually produced on held-out peers, asymmetric and
+//                measured. How often that band held on the newest-half walk-forward test is
+//                computed and printed next to it (fit.cov_*)
 //
 // The board ranks exactly the heuristic pre-token universe: tokenless, not an exchange, not a
 // versioned pool, not a wrapped/staked product, not in a bridged-token category. 758 protocols
@@ -72,6 +75,16 @@ export interface FitInfo {
   curve_placebo_iters: number;
   bootstrap_iters: number;
   board_checksum: string;
+  bear_factor: number;
+  bull_factor: number;
+  cov_band50_pct: number;
+  cov_band80_pct: number;
+  cov_wf_n: number;
+  odds_universe_n: number;
+  odds_prevalence: number;
+  value_terms: { term: string; median_fold: number; verdict: string }[];
+  odds_terms: { term: string; auc_without: number; brier_without: number; verdict: string }[];
+  calibration: { n: number; mean_pred: number; actual_share: number }[];
   categories: { category: string; comps: number; raw_factor: number; factor: number; token_rate: number; ranked: number }[];
 }
 
@@ -105,6 +118,7 @@ export interface BoardRow {
     farm_hours: number;
     farm_net_per_hour: number;
     farm_verdict: string;
+    farm_breakeven_usd: number | null;
     growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
@@ -147,6 +161,7 @@ export interface RadarRow {
   farm_hours: number;
   farm_net_per_hour: number;
   farm_verdict: string;
+  farm_breakeven_usd: number | null;
   growth_multiplier: number;
   maturity_multiplier: number;
   launch_propensity: number;
@@ -274,8 +289,15 @@ interface Scored {
 
 /** Fit the curve and peer factors once, then score every ranked protocol. */
 function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: LiveRow[] } {
+  // Our stated peer universe (see header): priced, standalone categories like the board's,
+  // dated. Snapshot order is preserved - fold assignment is index % 5 over this order.
   const comps = snapshot.protocols.filter(
-    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX',
+    (p) =>
+      p.mcap_usd !== null &&
+      p.mcap_usd > 0 &&
+      p.tvl_usd > 0 &&
+      !(p.category !== null && EXCLUDED_CATS.has(p.category)) &&
+      p.listed_at !== null,
   );
   const { a, b } = huberFit(
     comps.map((p) => Math.log10(p.tvl_usd)),
@@ -285,28 +307,101 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
 
   // Held-out honesty, computed not asserted: deterministic 5-fold CV of the size curve over
   // the comps (fold = index % 5). cvFold is the pixel of truth behind every bear/bull range.
-  const cvFold = (() => {
-    const xs = comps.map((p) => Math.log10(p.tvl_usd));
-    const ys = comps.map((p) => Math.log10(p.mcap_usd!));
-    const errs: number[] = [];
-    const flatErrs: number[] = [];
-    for (let fold = 0; fold < 5; fold++) {
-      const tx: number[] = [];
-      const ty: number[] = [];
-      const trainMult: number[] = [];
-      comps.forEach((p, i) => {
-        if (i % 5 !== fold) { tx.push(xs[i]!); ty.push(ys[i]!); trainMult.push(p.mcap_usd! / p.tvl_usd); }
-      });
-      const f = huberFit(tx, ty);
-      const flatMult = median(trainMult);
-      comps.forEach((p, i) => {
-        if (i % 5 !== fold) return;
-        const foldErr = (pred: number): number => Math.max(p.mcap_usd!, pred) / Math.max(1, Math.min(p.mcap_usd!, pred));
-        errs.push(foldErr(10 ** (f.a + f.b * xs[i]!)));
-        flatErrs.push(foldErr(flatMult * p.tvl_usd));
-      });
+  const catFactorsFor = (train: SnapshotProtocol[], f: { a: number; b: number }): Map<string, number> => {
+    const resid = new Map<string, number[]>();
+    for (const p of train) {
+      const cat = p.category ?? 'Uncategorised';
+      const list = resid.get(cat) ?? [];
+      list.push(Math.log10(p.mcap_usd!) - (f.a + f.b * Math.log10(p.tvl_usd)));
+      resid.set(cat, list);
     }
-    return { cv: Math.max(1.05, median(errs)), flat: Math.max(1.05, median(flatErrs)) };
+    const out = new Map<string, number>();
+    for (const [cat, list] of resid) {
+      if (list.length < 3) { out.set(cat, 1); continue; }
+      out.set(cat, clamp(10 ** (median(list) * (list.length / (list.length + 4))), 0.3, 3.0));
+    }
+    return out;
+  };
+  const quantile = (xs: number[], q: number): number => {
+    const s = [...xs].sort((x, y) => x - y);
+    const idx = Math.min(s.length - 1, Math.max(0, Math.floor(q * s.length)));
+    return s[idx]!;
+  };
+  // 5-fold CV (fold = index % 5) over the comps: intercept, flat multiple, curve alone and
+  // curve x category factor, plus the pooled out-of-fold log errors whose P25/P75 become
+  // the printed bear/bull band. Placebo row: 20 seeded TVL shuffles through the curve CV.
+  const cvFold = ((): {
+    cv: number; flat: number; intercept: number; bearF: number; bullF: number;
+    valueTerms: { term: string; median_fold: number; verdict: string }[];
+  } => {
+    const xs = comps.map((p) => Math.log10(p.tvl_usd));
+    const foldErr = (p: SnapshotProtocol, pred: number): number =>
+      Math.max(p.mcap_usd!, pred) / Math.max(1, Math.min(p.mcap_usd!, pred));
+    const runCv = (mode: 'intercept' | 'flat' | 'curve' | 'curveCat', shuffleSeed?: number): { errs: number[]; logErrs: number[] } => {
+      let seed = shuffleSeed ?? 0;
+      const rndS = (): number => {
+        seed = (seed + 0x6d2b79f5) >>> 0;
+        let t = seed;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const errs: number[] = [];
+      const logErrs: number[] = [];
+      for (let fold = 0; fold < 5; fold++) {
+        const train = comps.filter((_, i) => i % 5 !== fold);
+        const test = comps.filter((_, i) => i % 5 === fold);
+        if (mode === 'intercept') {
+          const med = median(train.map((p) => p.mcap_usd!));
+          for (const p of test) { errs.push(foldErr(p, med)); logErrs.push(Math.log10(p.mcap_usd! / med)); }
+          continue;
+        }
+        if (mode === 'flat') {
+          const med = median(train.map((p) => p.mcap_usd! / p.tvl_usd));
+          for (const p of test) { errs.push(foldErr(p, med * p.tvl_usd)); logErrs.push(Math.log10(p.mcap_usd! / (med * p.tvl_usd))); }
+          continue;
+        }
+        let tx = train.map((p) => Math.log10(p.tvl_usd));
+        if (shuffleSeed !== undefined) {
+          tx = [...tx];
+          for (let i = tx.length - 1; i > 0; i--) {
+            const j = Math.floor(rndS() * (i + 1));
+            const tmp = tx[i]!;
+            tx[i] = tx[j]!;
+            tx[j] = tmp;
+          }
+        }
+        const f = huberFit(tx, train.map((p) => Math.log10(p.mcap_usd!)));
+        const cf = mode === 'curveCat' ? catFactorsFor(train, f) : new Map<string, number>();
+        for (const p of test) {
+          const pred = 10 ** (f.a + f.b * Math.log10(p.tvl_usd)) * (cf.get(p.category ?? 'Uncategorised') ?? 1);
+          errs.push(foldErr(p, pred));
+          logErrs.push(Math.log10(p.mcap_usd! / pred));
+        }
+      }
+      return { errs, logErrs };
+    };
+    const rIntercept = runCv('intercept');
+    const rFlat = runCv('flat');
+    const rCurve = runCv('curve');
+    const rFull = runCv('curveCat');
+    const placeboMeds: number[] = [];
+    for (let s = 0; s < 20; s++) placeboMeds.push(median(runCv('curve', 77000 + s * 131).errs));
+    const r2 = (n: number): number => Math.round(n * 100) / 100;
+    return {
+      cv: Math.max(1.05, median(rFull.errs)),
+      flat: Math.max(1.05, median(rFlat.errs)),
+      intercept: Math.max(1.05, median(rIntercept.errs)),
+      bearF: Math.min(0.95, 10 ** quantile(rFull.logErrs, 0.25)),
+      bullF: Math.max(1.05, 10 ** quantile(rFull.logErrs, 0.75)),
+      valueTerms: [
+        { term: 'intercept only (median cap)', median_fold: r2(median(rIntercept.errs)), verdict: 'out' },
+        { term: 'flat multiple x TVL', median_fold: r2(median(rFlat.errs)), verdict: 'out' },
+        { term: 'size curve', median_fold: r2(median(rCurve.errs)), verdict: 'kept' },
+        { term: 'size curve x category peer factor', median_fold: r2(median(rFull.errs)), verdict: 'kept - final' },
+        { term: 'placebo: TVL shuffled (20 seeds, median)', median_fold: r2(median(placeboMeds)), verdict: 'placebo' },
+      ],
+    };
   })();
 
   // Temporal check, honestly scoped: fit the curve on the earliest half of the DATED comps
@@ -314,18 +409,45 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
   // comps cannot take part in a time split, and their held-out error runs higher, so this
   // number is optimistic vs the all-comp CV above - the page labels it exactly that way.
   // Curve placebo: seeded shuffles of caps across comps, refit, count |slope| reaching ours.
-  const evidence = ((): { wf: number; dated: number; curveBeats: number; curveIters: number } => {
-    const dated = comps
-      .filter((p) => p.listed_at !== null)
-      .sort((x, y) => (x.listed_at! < y.listed_at! ? -1 : x.listed_at! > y.listed_at! ? 1 : x.slug < y.slug ? -1 : 1));
+  const evidence = ((): {
+    wf: number; dated: number; curveBeats: number; curveIters: number;
+    cov50: number; cov80: number; covN: number;
+  } => {
+    const dated = [...comps].sort((x, y) =>
+      x.listed_at! < y.listed_at! ? -1 : x.listed_at! > y.listed_at! ? 1 : x.slug < y.slug ? -1 : 1);
     const half = Math.floor(dated.length / 2);
     const train = dated.slice(0, half);
     const test = dated.slice(half);
     const f = huberFit(train.map((p) => Math.log10(p.tvl_usd)), train.map((p) => Math.log10(p.mcap_usd!)));
+    const cfW = catFactorsFor(train, f);
+    const predW = (p: SnapshotProtocol): number =>
+      10 ** (f.a + f.b * Math.log10(p.tvl_usd)) * (cfW.get(p.category ?? 'Uncategorised') ?? 1);
     const wfFold = median(test.map((p) => {
-      const pred = 10 ** (f.a + f.b * Math.log10(p.tvl_usd));
+      const pred = predW(p);
       return Math.max(p.mcap_usd!, pred) / Math.max(1, Math.min(p.mcap_usd!, pred));
     }));
+    // Band honesty: P25/P75 and P10/P90 factors from the train half's own 5-fold CV log
+    // errors, then coverage measured on the untouched newest half. Printed, not asserted.
+    const trainLogErrs: number[] = [];
+    for (let fold = 0; fold < 5; fold++) {
+      const tr = train.filter((_, i) => i % 5 !== fold);
+      const te = train.filter((_, i) => i % 5 === fold);
+      const ff = huberFit(tr.map((p) => Math.log10(p.tvl_usd)), tr.map((p) => Math.log10(p.mcap_usd!)));
+      const cff = catFactorsFor(tr, ff);
+      for (const p of te) {
+        const pred = 10 ** (ff.a + ff.b * Math.log10(p.tvl_usd)) * (cff.get(p.category ?? 'Uncategorised') ?? 1);
+        trainLogErrs.push(Math.log10(p.mcap_usd! / pred));
+      }
+    }
+    const band = (qLo: number, qHi: number): number => {
+      const lo = quantile(trainLogErrs, qLo);
+      const hi = quantile(trainLogErrs, qHi);
+      const held = test.filter((p) => {
+        const e = Math.log10(p.mcap_usd! / predW(p));
+        return e >= lo && e <= hi;
+      }).length;
+      return test.length > 0 ? Math.round((held / test.length) * 1000) / 10 : 0;
+    };
     let st = 987654321 >>> 0;
     const rndP = (): number => {
       st = (st + 0x6d2b79f5) >>> 0;
@@ -348,7 +470,10 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
       }
       if (Math.abs(huberFit(xsC, ys).b) >= Math.abs(b)) beats++;
     }
-    return { wf: Math.round(wfFold * 100) / 100, dated: dated.length, curveBeats: beats, curveIters: IT };
+    return {
+      wf: Math.round(wfFold * 100) / 100, dated: dated.length, curveBeats: beats, curveIters: IT,
+      cov50: band(0.25, 0.75), cov80: band(0.1, 0.9), covN: test.length,
+    };
   })();
 
   // Category peer factor from curve residuals, shrunk by comp count: a category whose live
@@ -436,10 +561,19 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
     for (const [cat, s] of m) out.set(cat, (s.t + 3) / (s.n + 6));
     return out;
   };
-  const allProtos = snapshot.protocols;
-  const fullRates = ratesOf(allProtos);
+  // Our stated odds universe: the board's standalone exclusions applied to BOTH tokened and
+  // pre-token protocols, dated only (age measured, never imputed). Prevalence and n print
+  // wherever p appears, so the number can never be read as an all-market launch rate.
+  const inOddsUniverse = (p: SnapshotProtocol): boolean =>
+    p.listed_at !== null &&
+    !(p.category !== null && EXCLUDED_CATS.has(p.category)) &&
+    !VERSIONED.test(p.name) &&
+    !WRAPPED.test(p.name) &&
+    !EXCHANGE_PREFIX.some((x) => p.name.startsWith(x));
+  const oddsProtos = snapshot.protocols.filter(inOddsUniverse);
+  const fullRates = ratesOf(oddsProtos);
   const finalLogit = fitLogistic(
-    allProtos.map((p) => ({ x: featsOf(p, fullRates.get(p.category ?? 'Uncategorised') ?? 0.5), y: isPreToken(p) ? 0 : 1 })),
+    oddsProtos.map((p) => ({ x: featsOf(p, fullRates.get(p.category ?? 'Uncategorised') ?? 0.5), y: isPreToken(p) ? 0 : 1 })),
     300,
   );
   const propensityOf = (p: SnapshotProtocol): number =>
@@ -464,30 +598,70 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
     ys.forEach((y, i) => { if (y === 1) { sumPos += rank[i]!; nPos++; } else nNeg++; });
     return (sumPos - (nPos * (nPos + 1)) / 2) / (nPos * nNeg);
   };
-  const oddsCv = (labels: number[], iters: number): { auc: number; brier: number } => {
+  const oddsCv = (labels: number[], iters: number, dropIdx = -1): { auc: number; brier: number; ps: number[]; ys: number[] } => {
     const ps: number[] = [];
     const ys: number[] = [];
+    const pick = (p: SnapshotProtocol, rates: Map<string, number>): number[] => {
+      const x = featsOf(p, rates.get(p.category ?? 'Uncategorised') ?? 0.5);
+      return dropIdx >= 0 ? x.filter((_, j) => j !== dropIdx) : x;
+    };
     for (let fold = 0; fold < 5; fold++) {
-      const trainIdx = allProtos.map((_, i) => i).filter((i) => i % 5 !== fold);
-      const testIdx = allProtos.map((_, i) => i).filter((i) => i % 5 === fold);
-      const rates = ratesOf(trainIdx.map((i) => allProtos[i]!));
+      const trainIdx = oddsProtos.map((_, i) => i).filter((i) => i % 5 !== fold);
+      const testIdx = oddsProtos.map((_, i) => i).filter((i) => i % 5 === fold);
+      const rates = ratesOf(trainIdx.map((i) => oddsProtos[i]!));
       const model = fitLogistic(
-        trainIdx.map((i) => ({ x: featsOf(allProtos[i]!, rates.get(allProtos[i]!.category ?? 'Uncategorised') ?? 0.5), y: labels[i]! })),
+        trainIdx.map((i) => ({ x: pick(oddsProtos[i]!, rates), y: labels[i]! })),
         iters,
       );
       for (const i of testIdx) {
-        ps.push(model(featsOf(allProtos[i]!, rates.get(allProtos[i]!.category ?? 'Uncategorised') ?? 0.5)));
+        ps.push(model(pick(oddsProtos[i]!, rates)));
         ys.push(labels[i]!);
       }
     }
     const brier = ys.reduce((s, y, i) => s + (ps[i]! - y) ** 2, 0) / ys.length;
-    return { auc: aucOf(ps, ys), brier };
+    return { auc: aucOf(ps, ys), brier, ps, ys };
   };
-  const realLabels = allProtos.map((p) => (isPreToken(p) ? 0 : 1));
+  const realLabels = oddsProtos.map((p) => (isPreToken(p) ? 0 : 1));
   const oddsReal = oddsCv(realLabels, 300);
+  // Calibration quintiles from the same out-of-fold predictions: mean predicted share vs
+  // actual token share per fifth of protocols. Printed on the method page, not asserted.
+  const calibration = ((): { n: number; mean_pred: number; actual_share: number }[] => {
+    const pairs = oddsReal.ps.map((p, i) => ({ p, y: oddsReal.ys[i]! })).sort((x, y) => x.p - y.p);
+    const out: { n: number; mean_pred: number; actual_share: number }[] = [];
+    for (let b = 0; b < 5; b++) {
+      const slice = pairs.slice(Math.floor((b * pairs.length) / 5), Math.floor(((b + 1) * pairs.length) / 5));
+      if (slice.length === 0) continue;
+      out.push({
+        n: slice.length,
+        mean_pred: round4(slice.reduce((s, x) => s + x.p, 0) / slice.length),
+        actual_share: round4(slice.reduce((s, x) => s + x.y, 0) / slice.length),
+      });
+    }
+    return out;
+  })();
+  // Odds term ablation: drop one feature at a time through the same CV. A term stays only
+  // if removing it measurably hurts held-out AUC or Brier; the table prints the verdict.
+  const oddsTerms = ((): { term: string; auc_without: number; brier_without: number; verdict: string }[] => {
+    const names = ['category token rate', 'log10 TVL', 'age days', 'chain count', '7d change'];
+    return names.map((term, j) => {
+      const cv = oddsCv(realLabels, 300, j);
+      const hurts = oddsReal.auc - cv.auc >= 0.003 || cv.brier - oddsReal.brier >= 0.002;
+      return {
+        term,
+        auc_without: Math.round(cv.auc * 1000) / 1000,
+        brier_without: Math.round(cv.brier * 1000) / 1000,
+        verdict: hurts ? 'kept' : 'out - no gain',
+      };
+    });
+  })();
   // Label-shuffle placebo: seeded permutations of the token labels through the same CV
   // pipeline (fewer GD iterations for speed). beats = shuffles whose AUC reached ours.
-  const oddsStats = ((): { auc: number; brier: number; beats: number; iters: number } => {
+  const oddsStats = ((): {
+    auc: number; brier: number; beats: number; iters: number;
+    calibration: { n: number; mean_pred: number; actual_share: number }[];
+    oddsTerms: { term: string; auc_without: number; brier_without: number; verdict: string }[];
+    universeN: number; prevalence: number;
+  } => {
     let st = 20261213 >>> 0;
     const rndS = (): number => {
       st = (st + 0x6d2b79f5) >>> 0;
@@ -508,7 +682,12 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
       }
       if (oddsCv(shuffled, 120).auc >= oddsReal.auc) beats++;
     }
-    return { auc: Math.round(oddsReal.auc * 1000) / 1000, brier: Math.round(oddsReal.brier * 1000) / 1000, beats, iters: IT };
+    return {
+      auc: Math.round(oddsReal.auc * 1000) / 1000, brier: Math.round(oddsReal.brier * 1000) / 1000, beats, iters: IT,
+      calibration, oddsTerms,
+      universeN: oddsProtos.length,
+      prevalence: Math.round((realLabels.reduce((s, y) => s + y, 0) / Math.max(1, realLabels.length)) * 1000) / 1000,
+    };
   })();
 
   const ranked = snapshot.protocols.filter(isRankable);
@@ -607,6 +786,10 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
     odds_placebo_beats: oddsStats.beats, odds_placebo_iters: oddsStats.iters,
     curve_placebo_beats: evidence.curveBeats, curve_placebo_iters: evidence.curveIters,
     bootstrap_iters: BOOT_ITERS, board_checksum: '', categories,
+    bear_factor: round4(cvFold.bearF), bull_factor: round4(cvFold.bullF),
+    cov_band50_pct: evidence.cov50, cov_band80_pct: evidence.cov80, cov_wf_n: evidence.covN,
+    odds_universe_n: oddsStats.universeN, odds_prevalence: oddsStats.prevalence,
+    value_terms: cvFold.valueTerms, odds_terms: oddsStats.oddsTerms, calibration: oddsStats.calibration,
   };
   const live: LiveRow[] = [...comps]
     .sort((x, y) => y.mcap_usd! - x.mcap_usd!)
@@ -619,27 +802,54 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
 }
 
 /**
+ * Gas per farm transaction on the protocol's PRIMARY chain (chains[0] in the snapshot) -
+ * points accrue where the position sits, so the cheapest chain the protocol merely lists
+ * does not set the farmer's cost. Unknown chains price at a mid-tier $0.50.
+ */
+export function gasPerTx(chains: string[]): number {
+  const table: [string, number][] = [
+    ['solana', 0.03], ['tron', 0.05], ['sui', 0.05], ['aptos', 0.05], ['base', 0.08],
+    ['polygon', 0.1], ['starknet', 0.1], ['mantle', 0.1], ['arbitrum', 0.12], ['optimism', 0.12],
+    ['bsc', 0.15], ['binance', 0.15], ['scroll', 0.15], ['avalanche', 0.2], ['linea', 0.2],
+    ['ethereum', 1.2], ['bitcoin', 1.5],
+  ];
+  const primary = (chains[0] ?? '').toLowerCase();
+  for (const [key, v] of table) if (primary.includes(key)) return v;
+  return 0.5;
+}
+
+/**
  * Netted farm verdict for one row. Stated assumptions (printed on the page): a typical eligible
- * wallet captures alloc = clamp(implied x 0.00001, $8, $400) if a token launches - deliberately
- * stingy, so only the top of the board clears the bar; costs are the plan's gas over the hold
- * plus 5%/yr opportunity cost on the locked capital; hours are the plan's logged actions.
- * Net $/hr >= $50 FARM, >= $0 MARGINAL, else DROP IT.
+ * wallet capturing a pro-rata share is credited alloc = clamp(implied x 0.000008, $5, $800)
+ * if a token launches, scaled by sqrt(deposit/ticket) for the break-even deposit; costs are
+ * primary-chain gas (setup + weekly actions + exit) plus 5%/yr opportunity cost on the ticket;
+ * hours are setup 0.75 + 0.17/week + 0.25 per extra chain (max 3) + 0.5 exit.
+ * Net $/hr >= $50 FARM, >= $10 MARGINAL, else DROP IT (the stated floor: under $10/hr for
+ * weeks of wallet work is a no, whatever the fees). Nothing is capped into uniformity:
+ * alloc grows with implied value, so net $/hr separates the board.
  */
 export function farmVerdict(p: SnapshotProtocol, age: number | null, implied: number): {
-  alloc: number; capital: number; cost: number; hours: number; netPerHour: number; verdict: string;
+  alloc: number; capital: number; cost: number; hours: number; netPerHour: number; verdict: string; breakeven: number | null;
 } {
   const capital = p.tvl_usd >= 1_000_000_000 ? 200 : p.tvl_usd >= 100_000_000 ? 150 : p.tvl_usd >= 20_000_000 ? 100 : 50;
-  const gasSetup = capital >= 150 ? 8 : 4;
   const hold = age === null ? 45 : age < 365 ? 60 : 45;
   const weeks = Math.ceil(hold / 7);
-  const gasTotal = 3 + gasSetup + 2 * weeks + 3;
+  const g = gasPerTx(p.chains);
+  const gasTotal = (5 + 2 * weeks) * g;
   const oppCost = capital * 0.05 * (hold / 365);
   const cost = Math.round((gasTotal + oppCost) * 100) / 100;
-  const hours = Math.round((0.33 + 0.17 * weeks + 0.6) * 100) / 100;
-  const alloc = Math.round(clamp(implied * 0.00001, 8, 400));
+  const extraChains = Math.min(Math.max(p.chains.length - 1, 0), 3);
+  const hours = Math.round((0.75 + 0.17 * weeks + 0.25 * extraChains + 0.5) * 100) / 100;
+  const alloc = Math.round(clamp(implied * 0.000008, 5, 800));
   const netPerHour = Math.round(((alloc - cost) / hours) * 100) / 100;
-  const verdict = netPerHour >= 50 ? 'FARM' : netPerHour >= 0 ? 'MARGINAL' : 'DROP IT';
-  return { alloc, capital, cost, hours, netPerHour, verdict };
+  const verdict = netPerHour >= 50 ? 'FARM' : netPerHour >= 10 ? 'MARGINAL' : 'DROP IT';
+  // Deposit at which expected alloc (sqrt-scaled) covers cost + $50/hr: break-even ticket.
+  const need = cost + 50 * hours;
+  const breakeven = alloc >= need ? capital : Math.round(capital * (need / Math.max(alloc, 1)) ** 2);
+  return {
+    alloc, capital, cost, hours, netPerHour, verdict,
+    breakeven: breakeven !== null && breakeven <= 250000 ? breakeven : null,
+  };
 }
 
 export function stepText(text: string, cost: string, time: string): string {
@@ -683,13 +893,14 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
 export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
   const chain = chainOf(p);
   const capital = p.tvl_usd >= 1_000_000_000 ? 200 : p.tvl_usd >= 100_000_000 ? 150 : p.tvl_usd >= 20_000_000 ? 100 : 50;
-  const gas = capital >= 150 ? 8 : 4;
   const hold = age === null ? 45 : age < 365 ? 60 : 45;
   const weekly = p.chains.length > 1 ? 'on the chain where the position sits' : `on ${chain}`;
+  const g = gasPerTx(p.chains);
+  const money = (v: number): string => (v < 1 ? `$${v.toFixed(2)}` : `$${Math.round(v * 100) / 100}`);
   return [
     stepText(`Create a fresh wallet for the farm that holds only the $${capital} earmarked for ${p.name}, and keep its seed phrase offline.`, 'under $3 of gas for the first transaction', '10 minutes'),
-    stepText(actionFor(p, capital, chain), `$${capital} of capital and about $${gas} of gas`, '20 minutes to set up'),
-    stepText(`Make one more qualifying action each week ${weekly}: a top-up, a swap, a vote or a small borrow-repay, so the wallet appears in several weekly snapshots.`, 'about $2 of gas a week', '10 minutes a week'),
+    stepText(actionFor(p, capital, chain), `$${capital} of capital and about ${money(4 * g)} of gas on its main chain`, '20 minutes to set up'),
+    stepText(`Make one more qualifying action each week ${weekly}: a top-up, a swap, a vote or a small borrow-repay, so the wallet appears in several weekly snapshots.`, `about ${money(2 * g)} of gas a week`, '10 minutes a week'),
     stepText(`Apart from the small weekly action in step 3, leave the position untouched for ${hold} days; airdrop snapshots reward wallets that stayed eligible, not wallets that round-tripped.`, `the $${capital} stays locked in the position`, `${hold} days`),
     stepText(`Open the protocol's own points or rewards page from its official site and screenshot the wallet's standing before any claim window opens.`, 'no fee to check, and never pay to claim', '10 minutes'),
     stepText(`Bridge or swap only if the protocol's own docs name another chain for points; otherwise stay ${chain} to avoid paying bridge fees for no credit.`, `$0 extra, or about $3 if a bridge is required`, '15 minutes if needed'),
@@ -750,13 +961,14 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       farm_hours: fv.hours,
       farm_net_per_hour: fv.netPerHour,
       farm_verdict: fv.verdict,
+      farm_breakeven_usd: fv.breakeven,
       growth_pct: s.growthPct,
       growth_multiplier: round4(s.growthMult),
       maturity_multiplier: round4(s.maturityMult),
       launch_propensity: round4(s.propensity),
       if_launched_usd: Math.round(s.ifLaunched),
-      bear_usd: Math.max(1, Math.round(s.implied / fit.cv_median_fold)),
-      bull_usd: Math.round(s.implied * fit.cv_median_fold),
+      bear_usd: Math.max(1, Math.round(s.implied * fit.bear_factor)),
+      bull_usd: Math.round(s.implied * fit.bull_factor),
       peer_comps: s.peerComps,
       confidence: s.confidence,
       on_watchlist: watchSet.has(s.p.slug),
@@ -791,7 +1003,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
-    model_version: 'radar-6-logistic-evidence',
+    model_version: 'radar-7-own-universe-evidence',
     fit,
     accounting: {
       total: snapshot.protocols.length,
@@ -822,6 +1034,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       rank_lo: r.model.rank_lo, rank_hi: r.model.rank_hi,
       farm_alloc_usd: r.model.farm_alloc_usd, farm_capital_usd: r.model.farm_capital_usd, farm_cost_usd: r.model.farm_cost_usd,
       farm_hours: r.model.farm_hours, farm_net_per_hour: r.model.farm_net_per_hour, farm_verdict: r.model.farm_verdict,
+      farm_breakeven_usd: r.model.farm_breakeven_usd,
       growth_multiplier: r.model.growth_multiplier, maturity_multiplier: r.model.maturity_multiplier,
       launch_propensity: r.model.launch_propensity, peer_comps: r.model.peer_comps,
       confidence: r.model.confidence, farm_steps: r.farm_steps,
