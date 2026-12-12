@@ -5,21 +5,23 @@
 //   comps        live-token protocols with a market cap (the peer set), exchanges left out
 //   size curve   Huber-robust fit of log10(mcap) on log10(tvl) over the comps:
 //                curve(tvl) = 10^(a + b * log10(tvl))                (a, b fitted, not chosen)
-//   peer multiple per category: median(mcap/tvl) of the category's comps, winsorized to
-//                [0.05, 3.0] (one Rain-style 400x comp on $7M TVL must not set a whole
-//                category), then shrunk toward the global median multiple by comp count
-//                in log space (n/(n+6)), clamped [0.02, 1.2] - the linear peer model
-//                entrants and traders actually quote
-//   if_launched  geometric blend of the two peer models, sqrt(curve x tvl x shrunk_multiple):
-//                the curve alone crushes mega-protocols to 0.03x TVL; the linear model alone
-//                ignores that multiples fall with size. The blend is the honest middle, and
-//                both ingredients are printed on every detail page so either can be checked.
-//   rank ranges  120 seeded bootstrap refits of both peer models (mulberry32, fixed seed, so
+//   peer factor  per category: 10^(median log-residual of the category's comps vs the curve,
+//                shrunk by comp count n/(n+4)), clamped [0.3, 3.0] - a category that trades
+//                rich vs the curve gets lifted, poor gets cut, thin evidence barely moves.
+//                Under 3 comps the factor is held at 1.00 and the curve stands alone -
+//                printed on the row, never silent.
+//   if_launched  size curve x peer factor: what this protocol's size peers traded at.
+//                Both ingredients are printed on every detail page so either can be checked.
+//   rank ranges  120 seeded bootstrap refits of curve + factors (mulberry32, fixed seed, so
 //                runs stay byte-identical): each row carries its 10-90% bootstrap rank range
 //   growth       1 + 0.35 * tanh(change_7d / 40)      (damped: a hot week lifts, never doubles)
 //   maturity     0.85 + 0.15 * sqrt(min(age_days,1460)/1460), unknown age counts as 365 days
-//   launch odds  smoothed token rate of the category blended with a TVL sigmoid, kept mild:
-//                launch_factor = clamp(0.7 + 0.6 * p, 0.72, 1.28)
+//   launch nudge peer-prevalence propensity p: a 5-feature logistic fit ON the snapshot at
+//                run time (smoothed category token rate, log10 TVL, age in days, chain
+//                count, 7d change clipped) predicting "already has a token recorded".
+//                p is a cross-sectional prevalence, NOT a launch probability - it is only
+//                ever applied as the bounded nudge launch_factor = clamp(0.7 + 0.6p,
+//                0.72, 1.28). Its honest held-out score is printed from fit.odds_* below.
 //   implied      round(if_launched * growth * maturity * launch_factor)   <- the ranked value
 //   bear / bull  implied / cv and implied * cv, log-symmetric, where cv is the size curve's
 //                5-fold held-out median fold-error computed at run time from the comps -
@@ -59,9 +61,18 @@ export interface FitInfo {
   slope: number;
   comps: number;
   cv_median_fold: number;
-  global_multiple: number;
+  flat_cv_median_fold: number;
+  wf_dated_median_fold: number;
+  wf_dated_comps: number;
+  odds_auc: number;
+  odds_brier: number;
+  odds_placebo_beats: number;
+  odds_placebo_iters: number;
+  curve_placebo_beats: number;
+  curve_placebo_iters: number;
   bootstrap_iters: number;
-  categories: { category: string; comps: number; median_multiple: number; shrunk_multiple: number; token_rate: number; ranked: number }[];
+  board_checksum: string;
+  categories: { category: string; comps: number; raw_factor: number; factor: number; token_rate: number; ranked: number }[];
 }
 
 export interface BoardRow {
@@ -89,6 +100,7 @@ export interface BoardRow {
     rank_lo: number;
     rank_hi: number;
     farm_alloc_usd: number;
+    farm_capital_usd: number;
     farm_cost_usd: number;
     farm_hours: number;
     farm_net_per_hour: number;
@@ -130,6 +142,7 @@ export interface RadarRow {
   rank_lo: number;
   rank_hi: number;
   farm_alloc_usd: number;
+  farm_capital_usd: number;
   farm_cost_usd: number;
   farm_hours: number;
   farm_net_per_hour: number;
@@ -159,7 +172,12 @@ export interface RadarData {
   floor_usd: number;
   model_version: string;
   fit: FitInfo;
-  accounting: { total: number; token_recorded: number; tokenless_excluded: number; ranked: number; watchlist: number; above_floor_not_watchlist: number };
+  accounting: {
+    total: number; token_recorded: number; tokenless_excluded: number; ranked: number; watchlist: number; above_floor_not_watchlist: number;
+    token_priced_comps: number; token_no_cap: number;
+    excluded_reasons: { reason: string; count: number }[];
+    giants: { name: string; tvl_usd: number }[];
+  };
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -271,50 +289,86 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
     const xs = comps.map((p) => Math.log10(p.tvl_usd));
     const ys = comps.map((p) => Math.log10(p.mcap_usd!));
     const errs: number[] = [];
+    const flatErrs: number[] = [];
     for (let fold = 0; fold < 5; fold++) {
       const tx: number[] = [];
       const ty: number[] = [];
-      comps.forEach((p, i) => { if (i % 5 !== fold) { tx.push(xs[i]!); ty.push(ys[i]!); } });
+      const trainMult: number[] = [];
+      comps.forEach((p, i) => {
+        if (i % 5 !== fold) { tx.push(xs[i]!); ty.push(ys[i]!); trainMult.push(p.mcap_usd! / p.tvl_usd); }
+      });
       const f = huberFit(tx, ty);
+      const flatMult = median(trainMult);
       comps.forEach((p, i) => {
         if (i % 5 !== fold) return;
-        const pred = 10 ** (f.a + f.b * xs[i]!);
-        errs.push(Math.max(p.mcap_usd!, pred) / Math.max(1, Math.min(p.mcap_usd!, pred)));
+        const foldErr = (pred: number): number => Math.max(p.mcap_usd!, pred) / Math.max(1, Math.min(p.mcap_usd!, pred));
+        errs.push(foldErr(10 ** (f.a + f.b * xs[i]!)));
+        flatErrs.push(foldErr(flatMult * p.tvl_usd));
       });
     }
-    return Math.max(1.05, median(errs));
+    return { cv: Math.max(1.05, median(errs)), flat: Math.max(1.05, median(flatErrs)) };
   })();
 
-  // Category peer multiple: median mcap/tvl of the category's comps, winsorized to [0.05, 3.0]
-  // BEFORE shrinkage (a single $7M-TVL comp at 400x must not set a category), then shrunk
-  // toward the global median multiple in log space by comp count (n/(n+6)), clamped [0.02, 1.2].
-  const globalMultiple = median(comps.map((p) => p.mcap_usd! / p.tvl_usd));
-  const multiplesOf = (pool: SnapshotProtocol[]): Map<string, { median: number; shrunk: number; n: number }> => {
-    const byCat = new Map<string, number[]>();
-    for (const p of pool) {
-      const cat = p.category ?? 'Uncategorised';
-      const list = byCat.get(cat) ?? [];
-      list.push(p.mcap_usd! / p.tvl_usd);
-      byCat.set(cat, list);
+  // Temporal check, honestly scoped: fit the curve on the earliest half of the DATED comps
+  // (listing date present) and measure the median fold-error on the latest half. The undated
+  // comps cannot take part in a time split, and their held-out error runs higher, so this
+  // number is optimistic vs the all-comp CV above - the page labels it exactly that way.
+  // Curve placebo: seeded shuffles of caps across comps, refit, count |slope| reaching ours.
+  const evidence = ((): { wf: number; dated: number; curveBeats: number; curveIters: number } => {
+    const dated = comps
+      .filter((p) => p.listed_at !== null)
+      .sort((x, y) => (x.listed_at! < y.listed_at! ? -1 : x.listed_at! > y.listed_at! ? 1 : x.slug < y.slug ? -1 : 1));
+    const half = Math.floor(dated.length / 2);
+    const train = dated.slice(0, half);
+    const test = dated.slice(half);
+    const f = huberFit(train.map((p) => Math.log10(p.tvl_usd)), train.map((p) => Math.log10(p.mcap_usd!)));
+    const wfFold = median(test.map((p) => {
+      const pred = 10 ** (f.a + f.b * Math.log10(p.tvl_usd));
+      return Math.max(p.mcap_usd!, pred) / Math.max(1, Math.min(p.mcap_usd!, pred));
+    }));
+    let st = 987654321 >>> 0;
+    const rndP = (): number => {
+      st = (st + 0x6d2b79f5) >>> 0;
+      let t = st;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const xsC = comps.map((p) => Math.log10(p.tvl_usd));
+    const ysC = comps.map((p) => Math.log10(p.mcap_usd!));
+    let beats = 0;
+    const IT = 200;
+    for (let it = 0; it < IT; it++) {
+      const ys = [...ysC];
+      for (let i = ys.length - 1; i > 0; i--) {
+        const j = Math.floor(rndP() * (i + 1));
+        const tmp = ys[i]!;
+        ys[i] = ys[j]!;
+        ys[j] = tmp;
+      }
+      if (Math.abs(huberFit(xsC, ys).b) >= Math.abs(b)) beats++;
     }
-    const out = new Map<string, { median: number; shrunk: number; n: number }>();
-    for (const [cat, list] of byCat) {
-      const med = clamp(median(list), 0.05, 3.0);
-      const w = list.length / (list.length + 6);
-      const shrunk = clamp(Math.exp(w * Math.log(Math.max(med, 1e-6)) + (1 - w) * Math.log(globalMultiple)), 0.02, 1.2);
-      out.set(cat, { median: med, shrunk, n: list.length });
-    }
-    return out;
+    return { wf: Math.round(wfFold * 100) / 100, dated: dated.length, curveBeats: beats, curveIters: IT };
+  })();
+
+  // Category peer factor from curve residuals, shrunk by comp count: a category whose live
+  // comps systematically trade above the size curve (positive median log-residual) earns a
+  // lift; below the curve, a cut. Thin categories (< 3 comps) cannot move the curve - the
+  // factor is held at 1.00 and the row says so.
+  const residuals = new Map<string, number[]>();
+  for (const p of comps) {
+    const cat = p.category ?? 'Uncategorised';
+    const list = residuals.get(cat) ?? [];
+    list.push(Math.log10(p.mcap_usd!) - Math.log10(sizeCurve(p.tvl_usd)));
+    residuals.set(cat, list);
+  }
+  const catFactorOf = (cat: string | null): { factor: number; rawFactor: number; n: number } => {
+    const list = residuals.get(cat ?? 'Uncategorised') ?? [];
+    const rawFactor = list.length > 0 ? 10 ** median(list) : 1;
+    if (list.length < 3) return { factor: 1, rawFactor, n: list.length };
+    const shrunk = median(list) * (list.length / (list.length + 4));
+    return { factor: clamp(10 ** shrunk, 0.3, 3.0), rawFactor, n: list.length };
   };
-  const catTable = multiplesOf(comps);
-  const catFactorOf = (cat: string | null): { factor: number; medianMultiple: number; n: number } => {
-    const t = catTable.get(cat ?? 'Uncategorised');
-    if (!t) return { factor: globalMultiple, medianMultiple: globalMultiple, n: 0 };
-    return { factor: t.shrunk, medianMultiple: t.median, n: t.n };
-  };
-  /** If-launched value: geometric blend of the size curve and the linear peer-multiple model. */
-  const blendedBase = (tvl: number, shrunkMultiple: number, curve = sizeCurve(tvl)): number =>
-    Math.sqrt(Math.max(curve, 1) * Math.max(tvl, 1) * shrunkMultiple);
 
   // Launch propensity: smoothed category token rate blended with size, deliberately mild.
   const catStats = new Map<string, { tokened: number; n: number }>();
@@ -325,19 +379,144 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
     s.n++;
     catStats.set(cat, s);
   }
-  const propensityOf = (p: SnapshotProtocol): number => {
-    const s = catStats.get(p.category ?? 'Uncategorised') ?? { tokened: 0, n: 0 };
-    const catRate = (s.tokened + 3) / (s.n + 6);
-    const bySize = 1 / (1 + Math.exp(-(Math.log10(Math.max(p.tvl_usd, 1)) - 7) / 1.2));
-    return clamp(0.65 * catRate + 0.35 * bySize, 0.05, 0.95);
+  // Peer-prevalence propensity: logistic model fitted on all 758 protocols at run time.
+  // Predicts "a token is already recorded" from category token rate, size, age, chain
+  // count and 7d change. Deterministic full-batch gradient descent on standardized
+  // features, zero init, fixed iterations - two runs stay byte-identical. p is applied
+  // ONLY as the bounded launch nudge clamp(0.7 + 0.6p, 0.72, 1.28); it is a prevalence
+  // share, never multiplied raw into value and never called a launch probability.
+  const featsOf = (p: SnapshotProtocol, catRate: number): number[] => [
+    catRate,
+    Math.log10(Math.max(p.tvl_usd, 1)),
+    ageDays(snapshot.as_of, p.listed_at) ?? 365,
+    p.chains.length,
+    p.change_7d === null ? 0 : clamp(p.change_7d, -90, 200),
+  ];
+  const fitLogistic = (rows: { x: number[]; y: number }[], iters: number): ((x: number[]) => number) => {
+    const d = rows[0]!.x.length;
+    const mean = new Array<number>(d).fill(0);
+    const sd = new Array<number>(d).fill(0);
+    for (const r of rows) for (let j = 0; j < d; j++) mean[j]! += r.x[j]!;
+    for (let j = 0; j < d; j++) mean[j]! /= rows.length;
+    for (const r of rows) for (let j = 0; j < d; j++) sd[j]! += (r.x[j]! - mean[j]!) ** 2;
+    for (let j = 0; j < d; j++) sd[j] = Math.sqrt(sd[j]! / rows.length) || 1;
+    const w = new Array<number>(d).fill(0);
+    let b0 = 0;
+    const lam = 0.01;
+    const lr = 0.3;
+    for (let it = 0; it < iters; it++) {
+      const gw = new Array<number>(d).fill(0);
+      let gb = 0;
+      for (const r of rows) {
+        let z = b0;
+        for (let j = 0; j < d; j++) z += w[j]! * ((r.x[j]! - mean[j]!) / sd[j]!);
+        const e = 1 / (1 + Math.exp(-z)) - r.y;
+        gb += e;
+        for (let j = 0; j < d; j++) gw[j]! += e * ((r.x[j]! - mean[j]!) / sd[j]!);
+      }
+      for (let j = 0; j < d; j++) w[j]! -= lr * (gw[j]! / rows.length + lam * w[j]!);
+      b0 -= lr * (gb / rows.length);
+    }
+    return (x: number[]): number => {
+      let z = b0;
+      for (let j = 0; j < d; j++) z += w[j]! * ((x[j]! - mean[j]!) / sd[j]!);
+      return 1 / (1 + Math.exp(-z));
+    };
   };
+  const ratesOf = (protos: SnapshotProtocol[]): Map<string, number> => {
+    const m = new Map<string, { t: number; n: number }>();
+    for (const p of protos) {
+      const cat = p.category ?? 'Uncategorised';
+      const s = m.get(cat) ?? { t: 0, n: 0 };
+      if (!isPreToken(p)) s.t++;
+      s.n++;
+      m.set(cat, s);
+    }
+    const out = new Map<string, number>();
+    for (const [cat, s] of m) out.set(cat, (s.t + 3) / (s.n + 6));
+    return out;
+  };
+  const allProtos = snapshot.protocols;
+  const fullRates = ratesOf(allProtos);
+  const finalLogit = fitLogistic(
+    allProtos.map((p) => ({ x: featsOf(p, fullRates.get(p.category ?? 'Uncategorised') ?? 0.5), y: isPreToken(p) ? 0 : 1 })),
+    300,
+  );
+  const propensityOf = (p: SnapshotProtocol): number =>
+    clamp(finalLogit(featsOf(p, fullRates.get(p.category ?? 'Uncategorised') ?? 0.5)), 0.05, 0.95);
+
+  // Held-out honesty for the propensity: deterministic 5-fold CV (fold = index % 5 over
+  // snapshot order) with fold-internal category rates and standardization, so no test-fold
+  // information leaks into its own features. AUC is Mann-Whitney with tie-averaged ranks.
+  const aucOf = (ps: number[], ys: number[]): number => {
+    const order = ps.map((_, i) => i).sort((x, y) => ps[x]! - ps[y]!);
+    const rank = new Array<number>(ps.length);
+    for (let i = 0; i < order.length;) {
+      let j = i;
+      while (j + 1 < order.length && ps[order[j + 1]!] === ps[order[i]!]) j++;
+      const avg = (i + j) / 2 + 1;
+      for (let k = i; k <= j; k++) rank[order[k]!] = avg;
+      i = j + 1;
+    }
+    let sumPos = 0;
+    let nPos = 0;
+    let nNeg = 0;
+    ys.forEach((y, i) => { if (y === 1) { sumPos += rank[i]!; nPos++; } else nNeg++; });
+    return (sumPos - (nPos * (nPos + 1)) / 2) / (nPos * nNeg);
+  };
+  const oddsCv = (labels: number[], iters: number): { auc: number; brier: number } => {
+    const ps: number[] = [];
+    const ys: number[] = [];
+    for (let fold = 0; fold < 5; fold++) {
+      const trainIdx = allProtos.map((_, i) => i).filter((i) => i % 5 !== fold);
+      const testIdx = allProtos.map((_, i) => i).filter((i) => i % 5 === fold);
+      const rates = ratesOf(trainIdx.map((i) => allProtos[i]!));
+      const model = fitLogistic(
+        trainIdx.map((i) => ({ x: featsOf(allProtos[i]!, rates.get(allProtos[i]!.category ?? 'Uncategorised') ?? 0.5), y: labels[i]! })),
+        iters,
+      );
+      for (const i of testIdx) {
+        ps.push(model(featsOf(allProtos[i]!, rates.get(allProtos[i]!.category ?? 'Uncategorised') ?? 0.5)));
+        ys.push(labels[i]!);
+      }
+    }
+    const brier = ys.reduce((s, y, i) => s + (ps[i]! - y) ** 2, 0) / ys.length;
+    return { auc: aucOf(ps, ys), brier };
+  };
+  const realLabels = allProtos.map((p) => (isPreToken(p) ? 0 : 1));
+  const oddsReal = oddsCv(realLabels, 300);
+  // Label-shuffle placebo: seeded permutations of the token labels through the same CV
+  // pipeline (fewer GD iterations for speed). beats = shuffles whose AUC reached ours.
+  const oddsStats = ((): { auc: number; brier: number; beats: number; iters: number } => {
+    let st = 20261213 >>> 0;
+    const rndS = (): number => {
+      st = (st + 0x6d2b79f5) >>> 0;
+      let t = st;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const IT = 100;
+    let beats = 0;
+    for (let it = 0; it < IT; it++) {
+      const shuffled = [...realLabels];
+      for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(rndS() * (i + 1));
+        const tmp = shuffled[i]!;
+        shuffled[i] = shuffled[j]!;
+        shuffled[j] = tmp;
+      }
+      if (oddsCv(shuffled, 120).auc >= oddsReal.auc) beats++;
+    }
+    return { auc: Math.round(oddsReal.auc * 1000) / 1000, brier: Math.round(oddsReal.brier * 1000) / 1000, beats, iters: IT };
+  })();
 
   const ranked = snapshot.protocols.filter(isRankable);
   const scored: Scored[] = ranked.map((p) => {
     const age = ageDays(snapshot.as_of, p.listed_at);
-    const { factor, medianMultiple, n } = catFactorOf(p.category);
+    const { factor, rawFactor, n } = catFactorOf(p.category);
     const curve = sizeCurve(p.tvl_usd);
-    const ifLaunched = blendedBase(p.tvl_usd, factor, curve);
+    const ifLaunched = curve * factor;
     const growthPct = p.change_7d === null ? 0 : clamp(p.change_7d, -90, 200);
     const growthMult = 1 + 0.35 * Math.tanh(growthPct / 40);
     const maturityMult = 0.85 + 0.15 * Math.sqrt(Math.min(age ?? 365, 1460) / 1460);
@@ -349,14 +528,14 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
       p, age, implied, ifLaunched,
       compsMultiple: ifLaunched / Math.max(p.tvl_usd, 1),
       curveMultiple: curve / Math.max(p.tvl_usd, 1),
-      catFactor: factor, catMedian: medianMultiple,
+      catFactor: factor, catMedian: rawFactor,
       growthPct, growthMult, maturityMult, propensity,
       peerComps: n, confidence, rankLo: 0, rankHi: 0,
     };
   });
   scored.sort((x, y) => y.implied - x.implied || (x.p.slug < y.p.slug ? -1 : 1));
 
-  // Bootstrap rank ranges: 120 seeded refits of both peer models on resampled comps.
+  // Bootstrap rank ranges: 120 seeded refits of curve + category factors on resampled comps.
   // Fixed seed (mulberry32) keeps two runs byte-identical; growth/maturity/odds stay fixed,
   // only the peer evidence moves - which is exactly the uncertainty a rank range should show.
   const BOOT_ITERS = 120;
@@ -383,22 +562,18 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
     }
     const fitB = huberFit(xs, ys);
     const curveB = (tvl: number): number => 10 ** (fitB.a + fitB.b * Math.log10(Math.max(tvl, 1)));
-    const gB = median(sample.map((p) => p.mcap_usd! / p.tvl_usd));
-    const byCatB = new Map<string, number[]>();
+    const residB = new Map<string, number[]>();
     for (const p of sample) {
       const cat = p.category ?? 'Uncategorised';
-      const list = byCatB.get(cat) ?? [];
-      list.push(p.mcap_usd! / p.tvl_usd);
-      byCatB.set(cat, list);
+      const list = residB.get(cat) ?? [];
+      list.push(Math.log10(p.mcap_usd!) - Math.log10(curveB(p.tvl_usd)));
+      residB.set(cat, list);
     }
     const values = scored.map((s) => {
-      const list = byCatB.get(s.p.category ?? 'Uncategorised') ?? [];
-      let shrunkB = gB;
-      if (list.length > 0) {
-        const w = list.length / (list.length + 6);
-        shrunkB = clamp(Math.exp(w * Math.log(clamp(median(list), 0.05, 3.0)) + (1 - w) * Math.log(Math.max(gB, 1e-6))), 0.02, 1.2);
-      }
-      const base = Math.sqrt(Math.max(curveB(s.p.tvl_usd), 1) * Math.max(s.p.tvl_usd, 1) * shrunkB);
+      const list = residB.get(s.p.category ?? 'Uncategorised') ?? [];
+      let factorB = 1;
+      if (list.length >= 3) factorB = clamp(10 ** (median(list) * (list.length / (list.length + 4))), 0.3, 3.0);
+      const base = curveB(s.p.tvl_usd) * factorB;
       const launchFactor = clamp(0.7 + 0.6 * s.propensity, 0.72, 1.28);
       return { slug: s.p.slug, v: base * s.growthMult * s.maturityMult * launchFactor };
     });
@@ -412,22 +587,29 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
   }
 
   const categories = [...catStats.keys()].sort().map((cat) => {
-    const { factor, medianMultiple, n } = catFactorOf(cat === 'Uncategorised' ? null : cat);
+    const { factor, rawFactor, n } = catFactorOf(cat === 'Uncategorised' ? null : cat);
     const s = catStats.get(cat)!;
     return {
       category: cat,
       comps: n,
-      median_multiple: round4(medianMultiple),
-      shrunk_multiple: round4(factor),
+      raw_factor: round4(rawFactor),
+      factor: round4(factor),
       token_rate: round4((s.tokened + 3) / (s.n + 6)),
       ranked: ranked.filter((p) => (p.category ?? 'Uncategorised') === cat).length,
     };
   }).filter((c) => c.ranked > 0);
 
-  const fit: FitInfo = { intercept: round4(a), slope: round4(b), comps: comps.length, cv_median_fold: Math.round(cvFold * 100) / 100, global_multiple: round4(globalMultiple), bootstrap_iters: BOOT_ITERS, categories };
+  const fit: FitInfo = {
+    intercept: round4(a), slope: round4(b), comps: comps.length,
+    cv_median_fold: Math.round(cvFold.cv * 100) / 100, flat_cv_median_fold: Math.round(cvFold.flat * 100) / 100,
+    wf_dated_median_fold: evidence.wf, wf_dated_comps: evidence.dated,
+    odds_auc: oddsStats.auc, odds_brier: oddsStats.brier,
+    odds_placebo_beats: oddsStats.beats, odds_placebo_iters: oddsStats.iters,
+    curve_placebo_beats: evidence.curveBeats, curve_placebo_iters: evidence.curveIters,
+    bootstrap_iters: BOOT_ITERS, board_checksum: '', categories,
+  };
   const live: LiveRow[] = [...comps]
     .sort((x, y) => y.mcap_usd! - x.mcap_usd!)
-    .slice(0, 48)
     .map((p) => ({
       slug: p.slug, name: p.name, category: p.category, chains: p.chains,
       tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd, change_7d: p.change_7d,
@@ -444,7 +626,7 @@ function scoreAll(snapshot: Snapshot): { scored: Scored[]; fit: FitInfo; live: L
  * Net $/hr >= $50 FARM, >= $0 MARGINAL, else DROP IT.
  */
 export function farmVerdict(p: SnapshotProtocol, age: number | null, implied: number): {
-  alloc: number; cost: number; hours: number; netPerHour: number; verdict: string;
+  alloc: number; capital: number; cost: number; hours: number; netPerHour: number; verdict: string;
 } {
   const capital = p.tvl_usd >= 1_000_000_000 ? 200 : p.tvl_usd >= 100_000_000 ? 150 : p.tvl_usd >= 20_000_000 ? 100 : 50;
   const gasSetup = capital >= 150 ? 8 : 4;
@@ -457,7 +639,7 @@ export function farmVerdict(p: SnapshotProtocol, age: number | null, implied: nu
   const alloc = Math.round(clamp(implied * 0.00001, 8, 400));
   const netPerHour = Math.round(((alloc - cost) / hours) * 100) / 100;
   const verdict = netPerHour >= 50 ? 'FARM' : netPerHour >= 0 ? 'MARGINAL' : 'DROP IT';
-  return { alloc, cost, hours, netPerHour, verdict };
+  return { alloc, capital, cost, hours, netPerHour, verdict };
 }
 
 export function stepText(text: string, cost: string, time: string): string {
@@ -563,6 +745,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       rank_lo: s.rankLo,
       rank_hi: s.rankHi,
       farm_alloc_usd: fv.alloc,
+      farm_capital_usd: fv.capital,
       farm_cost_usd: fv.cost,
       farm_hours: fv.hours,
       farm_net_per_hour: fv.netPerHour,
@@ -584,19 +767,43 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   });
 
   const tokenRecorded = snapshot.protocols.filter((p) => !isPreToken(p)).length;
+  // Cover accounting, computed not asserted: why every tokenless protocol that is not ranked
+  // was set aside (same priority order as isRankable), and the biggest of them by name.
+  const rankedSlugs = new Set(board.map((r) => r.slug));
+  const excluded = snapshot.protocols.filter((p) => isPreToken(p) && !rankedSlugs.has(p.slug));
+  const excluded_reasons: { reason: string; count: number }[] = [];
+  const bump = (reason: string): void => {
+    const hit = excluded_reasons.find((x) => x.reason === reason);
+    if (hit) hit.count++;
+    else excluded_reasons.push({ reason, count: 1 });
+  };
+  for (const p of excluded) {
+    const cat = p.category ?? '';
+    if (cat === 'Bridge' || cat === 'Canonical Bridge') bump('bridged-token categories');
+    else if (cat === 'Liquid Staking' || cat === 'Liquid Restaking' || cat === 'Restaked BTC') bump('liquid-staking categories');
+    else if (cat === 'CEX') bump('exchange category');
+    else if (VERSIONED.test(p.name) || WRAPPED.test(p.name)) bump('versioned / wrapped / staked products');
+    else if (EXCHANGE_PREFIX.some((x) => p.name.startsWith(x))) bump('exchange-branded names');
+    else bump('other tokenless');
+  }
+  const giants = [...excluded].sort((x, y) => y.tvl_usd - x.tvl_usd).slice(0, 6).map((p) => ({ name: p.name, tvl_usd: p.tvl_usd }));
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
-    model_version: 'radar-3-blend-bootstrap-verdict',
+    model_version: 'radar-6-logistic-evidence',
     fit,
     accounting: {
       total: snapshot.protocols.length,
       token_recorded: tokenRecorded,
-      tokenless_excluded: snapshot.protocols.length - tokenRecorded - board.length,
+      tokenless_excluded: excluded.length,
       ranked: board.length,
       watchlist: snapshot.watchlist.length,
       above_floor_not_watchlist: board.filter((r) => r.model.above_floor_not_watchlist).length,
+      token_priced_comps: live.length,
+      token_no_cap: tokenRecorded - live.length,
+      excluded_reasons,
+      giants,
     },
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
@@ -613,7 +820,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       comps_multiple: r.model.comps_multiple, curve_multiple: r.model.curve_multiple,
       category_factor: r.model.category_factor, cat_median_multiple: r.model.cat_median_multiple,
       rank_lo: r.model.rank_lo, rank_hi: r.model.rank_hi,
-      farm_alloc_usd: r.model.farm_alloc_usd, farm_cost_usd: r.model.farm_cost_usd,
+      farm_alloc_usd: r.model.farm_alloc_usd, farm_capital_usd: r.model.farm_capital_usd, farm_cost_usd: r.model.farm_cost_usd,
       farm_hours: r.model.farm_hours, farm_net_per_hour: r.model.farm_net_per_hour, farm_verdict: r.model.farm_verdict,
       growth_multiplier: r.model.growth_multiplier, maturity_multiplier: r.model.maturity_multiplier,
       launch_propensity: r.model.launch_propensity, peer_comps: r.model.peer_comps,

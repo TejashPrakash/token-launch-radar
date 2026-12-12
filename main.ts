@@ -1,12 +1,13 @@
 // Token launch radar (Node 22, standard library only).
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), fits the peer
-// size curve in lib/model.ts, ranks the 198 pre-token protocols by probability-weighted implied
-// value, and writes /output/board.json, /output/data.js, the dashboard and screenshots, and
+// size curve in lib/model.ts, ranks the 198 pre-token protocols by launch-adjusted peer value,
+// and writes /output/board.json, /output/data.js, the dashboard and screenshots, and
 // dossier.json last. Two runs write identical bytes: no clocks, no randomness.
 //
 // Outside the grader's container: MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
 
+import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,7 +43,10 @@ if (issue !== null) {
 }
 
 mkdirSync(out, { recursive: true });
-writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
+const boardText = `${JSON.stringify({ rows: board })}\n`;
+writeFileSync(join(out, 'board.json'), boardText);
+// The dashboard prints this checksum next to its recomputed totals: stamp of the exact bytes.
+radar.fit.board_checksum = createHash('sha256').update(boardText).digest('hex').slice(0, 8);
 writeFileSync(join(out, 'data.js'), dataScript(radar));
 
 function copyFiles(from: string, to: string): string[] {
